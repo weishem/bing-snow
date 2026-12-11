@@ -1,0 +1,440 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>赏雪 · 仿 Bing 雪效</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{width:100%;height:100%;overflow:hidden}
+body{
+  font-family:"Segoe UI","Microsoft YaHei",sans-serif;
+  background:linear-gradient(180deg,#070f22 0%,#122444 42%,#274161 72%,#3a5873 100%);
+  position:relative;color:#fff;
+}
+.mountains{
+  position:absolute;left:0;bottom:0;width:100%;height:48%;
+  background:linear-gradient(180deg,rgba(120,160,200,.28),rgba(10,25,50,.85));
+  clip-path:polygon(0 100%,0 62%,8% 38%,16% 56%,28% 22%,38% 50%,50% 14%,62% 48%,74% 20%,84% 52%,93% 30%,100% 58%,100% 100%);
+  pointer-events:none;
+}
+.center{
+  position:absolute;top:26%;left:50%;transform:translateX(-50%);
+  width:min(92vw,660px);text-align:center;z-index:10;
+}
+.logo{font-size:44px;font-weight:600;letter-spacing:2px;margin-bottom:26px;text-shadow:0 2px 18px rgba(0,0,0,.4)}
+.search{
+  display:flex;align-items:center;height:56px;border-radius:28px;
+  background:rgba(255,255,255,.96);box-shadow:0 8px 32px rgba(0,0,0,.35);
+  padding:0 8px 0 22px;
+}
+.search input{flex:1;border:0;outline:0;font-size:17px;color:#1b2430;background:transparent;height:100%}
+.search button{
+  width:42px;height:42px;flex:none;border:0;border-radius:50%;background:#2b6cb0;color:#fff;
+  cursor:pointer;display:grid;place-items:center;
+}
+.toggle{
+  margin-top:24px;padding:10px 26px;border:1px solid rgba(255,255,255,.45);
+  border-radius:24px;background:rgba(255,255,255,.12);color:#fff;font-size:15px;
+  cursor:pointer;backdrop-filter:blur(6px);transition:.2s;
+}
+.toggle:hover{background:rgba(255,255,255,.22)}
+.toggle[aria-pressed="true"]{background:rgba(255,255,255,.3);border-color:#fff}
+#snow{position:fixed;inset:0;z-index:5;pointer-events:none;transform-origin:0 0}
+.hint{position:absolute;bottom:18px;width:100%;text-align:center;font-size:12px;color:rgba(255,255,255,.55);z-index:10}
+</style>
+</head>
+<body>
+<div class="mountains"></div>
+<div class="center">
+  <div class="logo">Bing</div>
+  <div class="search" id="search">
+    <input type="text" placeholder="搜索网页" aria-label="搜索网页">
+    <button type="button" aria-label="搜索">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <circle cx="10.5" cy="10.5" r="6.5"/>
+        <path d="m15.5 15.5 4.2 4.2" stroke-linecap="round"/>
+      </svg>
+    </button>
+  </div>
+  <button class="toggle" id="toggle" type="button" aria-pressed="false">赏雪</button>
+</div>
+<div class="hint">移动鼠标可拨动雪花，鼠标靠近搜索框会触发雪花漩涡</div>
+<canvas id="snow"></canvas>
+<script>
+(() => {
+  'use strict';
+  const canvas = document.getElementById('snow');
+  const ctx = canvas.getContext('2d');
+  const toggle = document.getElementById('toggle');
+  const search = document.getElementById('search');
+
+  // 虚拟坐标系：1600×900 逻辑空间 + CSS scale 放大，还原 Bing 的大小观感
+  const SCENE_W = 1600, SCENE_H = 900;
+  let W = 0, H = 0, LW = 0, LH = 0, scale = 1, dpr = 1;
+  let flakes = [];
+  const shapeCache = new Map();
+  let powder = null;
+  let raf = 0, running = false, last = 0;
+  let scrollVel = 0, scrollTarget = 0;
+  let rnd = null;
+
+  // 指针状态 + 轨迹
+  const pointer = { x: -999, y: -999, vx: 0, vy: 0, time: 0, strength: 0 };
+
+  // 搜索框漩涡：指针进入搜索框附近触发，8 秒冷却
+  let swirlStart = -10, swirlEnd = -10, nextSwirlAt = 0, swirlStrength = 0;
+
+  function mulberry32(a) {
+    return function () {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function hash(x, y, s) {
+    let n = Math.imul(x, 374761393) + Math.imul(y, 668265263) + Math.imul(s, 1442695041);
+    n = Math.imul(n ^ (n >>> 13), 1274126177);
+    return ((n ^ (n >>> 16)) >>> 0) / 4294967296;
+  }
+  function noise(x, y, s) {
+    const xi = Math.floor(x), yi = Math.floor(y);
+    const xf = x - xi, yf = y - yi;
+    const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+    const a = hash(xi, yi, s), b = hash(xi + 1, yi, s);
+    const c = hash(xi, yi + 1, s), d = hash(xi + 1, yi + 1, s);
+    return (a * (1 - u) + b * u) * (1 - v) + (c * (1 - u) + d * u) * v;
+  }
+
+  // 形状生成器：六重对称，随机参数一次生成再旋转复制
+  function makeDendrite(r) {
+    const segs = [];
+    const main = 0.78 + r() * 0.2;
+    const count = 2 + Math.floor(r() * 3);
+    const branches = [];
+    for (let i = 0; i < count; i++) {
+      branches.push({
+        t: 0.26 + (i / count) * 0.6,
+        len: (0.16 + r() * 0.2) * (1 - i * 0.08),
+        ang: 0.5 + r() * 0.28
+      });
+    }
+    for (let a = 0; a < 6; a++) {
+      const th = (a * Math.PI) / 3;
+      const c = Math.cos(th), s = Math.sin(th);
+      const rot = (x, y) => ({ x: x * c - y * s, y: x * s + y * c });
+      const p0 = rot(0, 0), p1 = rot(main, 0);
+      segs.push([p0.x, p0.y, p1.x, p1.y]);
+      for (const b of branches) {
+        const bx = b.t * main;
+        const base = rot(bx, 0);
+        for (const sign of [1, -1]) {
+          const ex = bx + b.len * Math.cos(b.ang);
+          const ey = b.len * Math.sin(b.ang) * sign;
+          const tip = rot(ex, ey);
+          segs.push([base.x, base.y, tip.x, tip.y]);
+        }
+      }
+    }
+    return segs;
+  }
+  function makeStar(r) {
+    const segs = [];
+    const main = 0.72 + r() * 0.25;
+    const half = 0.14 + r() * 0.08;
+    for (let a = 0; a < 6; a++) {
+      const th = (a * Math.PI) / 3;
+      const c = Math.cos(th), s = Math.sin(th);
+      const rot = (x, y) => ({ x: x * c - y * s, y: x * s + y * c });
+      const tip = rot(main, 0);
+      const l = rot(main - half, half), rgt = rot(main - half, -half);
+      segs.push([0, 0, tip.x, tip.y]);
+      segs.push([l.x, l.y, tip.x, tip.y]);
+      segs.push([rgt.x, rgt.y, tip.x, tip.y]);
+    }
+    return segs;
+  }
+  function makeSimple(r) {
+    const segs = [];
+    const main = 0.7 + r() * 0.3;
+    for (let a = 0; a < 6; a++) {
+      const th = (a * Math.PI) / 3;
+      segs.push([0, 0, Math.cos(th) * main, Math.sin(th) * main]);
+    }
+    return segs;
+  }
+  function makeShape(r) {
+    const t = r();
+    return t < 0.5 ? makeDendrite(r) : t < 0.8 ? makeStar(r) : makeSimple(r);
+  }
+
+  function makePowder() {
+    const c = document.createElement('canvas');
+    c.width = c.height = 24;
+    const x = c.getContext('2d');
+    const g = x.createRadialGradient(12, 12, 0, 12, 12, 12);
+    g.addColorStop(0, '#fffdfa');
+    g.addColorStop(0.42, 'rgba(246,252,255,.88)');
+    g.addColorStop(1, 'rgba(232,244,255,0)');
+    x.fillStyle = g;
+    x.fillRect(0, 0, 24, 24);
+    return c;
+  }
+
+  function renderShape(shape) {
+    const key = shape.map(s => s.map(v => v.toFixed(3)).join(',')).join('|');
+    if (shapeCache.has(key)) return shapeCache.get(key);
+    const c = document.createElement('canvas');
+    c.width = c.height = 80;
+    const x = c.getContext('2d');
+    x.translate(40, 40);
+    x.scale(34, 34);
+    x.lineCap = 'round';
+    x.beginPath();
+    for (const s of shape) { x.moveTo(s[0], s[1]); x.lineTo(s[2], s[3]); }
+    x.strokeStyle = 'rgba(70,100,130,.5)'; x.lineWidth = 0.105; x.stroke();
+    x.strokeStyle = '#f5fbff'; x.lineWidth = 0.068; x.stroke();
+    shapeCache.set(key, c);
+    return c;
+  }
+
+  function makeDesign(r, i, total) {
+    const cut = total * 0.16;
+    const standout = i < cut;
+    const shape = makeShape(r);
+    const roll = r();
+    const size = roll < 0.04 ? 1.75 : roll < 0.18 ? 1.5 : 1.25;
+    const radius = standout
+      ? 14 * Math.pow(50 / 14, Math.pow((i + r()) / cut, 1.05)) * 0.5 * size
+      : 3.2 * Math.pow(10 / 3.2, Math.pow((i - cut + r()) / (total - cut), 1.42)) * 0.5 * size;
+    return {
+      shape: renderShape(shape),
+      radius,
+      opacity: standout ? 0.75 + 0.25 * r() : 0.45 + 0.4 * r(),
+      powder: !standout && radius < 2.6
+    };
+  }
+
+  function resetFlake(f, initial) {
+    f.x = rnd() * LW;
+    f.y = initial ? rnd() * LH : -f.radius - 10;
+    f.vx = (rnd() - 0.5) * 16;
+    f.vy = 8 + f.radius * (0.5 + rnd() * 0.6);
+    f.angle = rnd() * Math.PI * 2;
+    f.spin = (rnd() - 0.5) * 1.2;
+    f.seed = Math.floor(rnd() * 10000);
+    f.phase = rnd() * Math.PI * 2;
+    f.age = 0;
+    f.handOrbitUntil = -1;
+    f.handReleaseUntil = -1;
+    f.handAnchor = null;
+    return f;
+  }
+
+  function build() {
+    const r = mulberry32(Math.floor(Math.random() * 1e9));
+    rnd = r;
+    const total = Math.max(300, Math.min(1200, 10 * Math.round((LW * LH * scale * scale) / 18000)));
+    const designs = [];
+    for (let i = 0; i < total; i++) designs.push(makeDesign(r, i, total));
+    for (let i = designs.length - 1; i > 0; i--) {
+      const j = Math.floor(r() * (i + 1));
+      [designs[i], designs[j]] = [designs[j], designs[i]];
+    }
+    flakes = designs.map((d, i) => {
+      const f = resetFlake({ design: d, radius: d.radius }, true);
+      if (i % 5 !== 0) {
+        f.y = ((i % 8) + r()) / 8 * LH;
+        f.entersAt = 0.65 * r();
+        f.entranceFade = 0.35 + 0.3 * r();
+      } else {
+        f.entersAt = 0;
+        f.entranceFade = 0;
+      }
+      return f;
+    });
+    powder = makePowder();
+  }
+
+  function resize() {
+    W = innerWidth; H = innerHeight;
+    scale = Math.max(W / SCENE_W, H / SCENE_H);
+    LW = W / scale; LH = H / scale;
+    dpr = Math.min(devicePixelRatio || 1, 2);
+    canvas.width = Math.round(LW * dpr);
+    canvas.height = Math.round(LH * dpr);
+    canvas.style.width = LW + 'px';
+    canvas.style.height = LH + 'px';
+    canvas.style.transform = 'scale(' + scale + ')';
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    if (running) build();
+  }
+
+  function onMove(e) {
+    const lx = e.clientX / scale, ly = e.clientY / scale;
+    const now = performance.now();
+    const dt = Math.max(8, now - pointer.time) / 1000;
+    if (pointer.time && now - pointer.time < 180) {
+      pointer.vx = pointer.vx * 0.35 + ((lx - pointer.x) / dt) * 0.65;
+      pointer.vy = pointer.vy * 0.35 + ((ly - pointer.y) / dt) * 0.65;
+    } else {
+      pointer.vx = 0; pointer.vy = 0;
+    }
+    pointer.x = lx; pointer.y = ly;
+    pointer.time = now;
+    pointer.strength = 1;
+
+    // 指针进入搜索框附近触发漩涡（8 秒冷却）
+    const box = search.getBoundingClientRect();
+    const cxb = box.left + box.width / 2, cyb = box.top + box.height / 2;
+    const inZone = Math.hypot(e.clientX - cxb, e.clientY - cyb) < box.width * 1.6;
+    if (inZone && now >= nextSwirlAt) {
+      swirlStart = now / 1000;
+      swirlEnd = swirlStart + 1.1;
+      nextSwirlAt = now + 8000;
+    }
+  }
+
+  function onWheel(e) {
+    scrollTarget += Math.max(-60, Math.min(60, e.deltaY * 0.05));
+  }
+
+  function tryGrab(f, time) {
+    const sp = Math.hypot(pointer.vx, pointer.vy);
+    if (pointer.strength <= 0.25 || sp <= 0) return;
+    const dx = f.x - pointer.x, dy = f.y - pointer.y;
+    const dist = Math.hypot(dx, dy);
+    const range = 200 * (time < f.handOrbitUntil ? 1.6 : 1) * (0.6 + 0.4 * Math.min(1.3, sp / 400));
+    if (dist < range) {
+      const wave = Math.sin(78.233 * f.phase + 1.7);
+      const canGrab = wave > 0 || (time < f.handOrbitUntil && pointer.strength > 0.75);
+      if (canGrab) {
+        f.handAnchor = { x: pointer.x, y: pointer.y };
+        f.handOrbitStart = time;
+        f.handOrbitUntil = time + 1.4 + (f.phase / (Math.PI * 2)) * 0.4;
+        f.handReleaseUntil = f.handOrbitUntil + 2.6;
+      }
+    }
+  }
+
+  function step(dt, time) {
+    scrollVel += (scrollTarget - scrollVel) * Math.min(1, dt * 4.5);
+    scrollTarget *= Math.exp(-dt * 3);
+    pointer.strength *= Math.exp(-dt * 1.5);
+
+    swirlStrength = (time >= swirlStart && time < swirlEnd)
+      ? Math.pow(Math.sin((time - swirlStart) / (swirlEnd - swirlStart) * Math.PI), 2) : 0;
+
+    const box = search.getBoundingClientRect();
+    const sCX = (box.left + box.width / 2) / scale;
+    const sCY = (box.top + box.height / 2) / scale;
+    const sR = (box.width / 2 + 40) / scale;
+
+    for (const f of flakes) {
+      f.age += dt;
+      tryGrab(f, time);
+
+      const windX = (noise(f.x * 0.002, f.y * 0.002 + time * 0.15, f.seed) - 0.5) * 52;
+      const windY = (noise(f.x * 0.002 + 100, f.y * 0.002 + time * 0.12, f.seed + 7) - 0.5) * 20;
+      const terminal = 16 + f.radius * 3.5;
+
+      // 手抓绕转 / 释放
+      const orbiting = time < f.handOrbitUntil;
+      const releasing = !orbiting && time >= f.handOrbitUntil && time < f.handReleaseUntil;
+      let hx = 0, hy = 0;
+      if (orbiting && f.handAnchor) {
+        const dx = f.handAnchor.x - f.x, dy = f.handAnchor.y - f.y;
+        const d = Math.hypot(dx, dy) || 1;
+        const pull = 900, spin = 320;
+        hx = (dx / d) * pull + (-dy / d) * spin;
+        hy = (dy / d) * pull + (dx / d) * spin;
+      } else if (releasing) {
+        hy = -40;
+      }
+
+      // 搜索框漩涡
+      let sx = 0, sy = 0;
+      if (swirlStrength > 0) {
+        const dx = sCX - f.x, dy = sCY - f.y;
+        const d = Math.hypot(dx, dy);
+        if (d < 260 && d > 1) {
+          const s = (1 - d / 260) * swirlStrength * 1400;
+          sx = (dx / d) * s * 0.5 + (-dy / d) * s * 0.85;
+          sy = (dy / d) * s * 0.5 + (dx / d) * s * 0.85;
+        }
+      }
+
+      const response = 0.9;
+      f.vx += (windX - f.vx) * response * dt + (hx + sx) * dt;
+      f.vy += (terminal - f.vy) * 0.945 * dt + (windY + hy + sy + scrollVel * 0.5) * dt;
+
+      const sp = Math.hypot(f.vx, f.vy);
+      const maxV = orbiting ? 520 : (releasing || sx || sy) ? 200 : 420;
+      if (sp > maxV) { f.vx *= maxV / sp; f.vy *= maxV / sp; }
+
+      f.x += f.vx * dt;
+      f.y += f.vy * dt;
+      f.angle += (f.spin + windX * 0.002) * dt;
+
+      if (f.y > LH + f.radius + 4 || f.y < -f.radius - 4 ||
+          f.x < -f.radius - 4 || f.x > LW + f.radius + 4) resetFlake(f, false);
+    }
+  }
+
+  function draw(time) {
+    ctx.clearRect(0, 0, LW, LH);
+    for (const f of flakes) {
+      if (time < f.entersAt || f.y + f.radius <= 0) continue;
+      const img = f.design.powder ? powder : f.design.shape;
+      const r = f.radius;
+      const alpha = f.entersAt > 0 ? Math.min(1, (time - f.entersAt) / f.entranceFade) : 1;
+      ctx.save();
+      ctx.translate(f.x, f.y);
+      ctx.rotate(f.angle);
+      ctx.globalAlpha = f.design.opacity * alpha;
+      ctx.drawImage(img, -r, -r, r * 2, r * 2);
+      ctx.restore();
+    }
+    const box = search.getBoundingClientRect();
+    ctx.clearRect(box.left / scale - 6, box.top / scale - 6, box.width / scale + 12, box.height / scale + 12);
+  }
+
+  function frame(now) {
+    if (!running) return;
+    const dt = last ? Math.min(0.05, (now - last) / 1000) : 1 / 60;
+    last = now;
+    step(dt, now / 1000);
+    draw(now / 1000);
+    raf = requestAnimationFrame(frame);
+  }
+
+  function start() {
+    if (running) return;
+    resize();
+    build();
+    running = true; last = 0;
+    raf = requestAnimationFrame(frame);
+    toggle.setAttribute('aria-pressed', 'true');
+    toggle.textContent = '停止赏雪';
+  }
+
+  function stop() {
+    if (!running) return;
+    running = false;
+    cancelAnimationFrame(raf);
+    ctx.clearRect(0, 0, LW, LH);
+    flakes = []; shapeCache.clear();
+    toggle.setAttribute('aria-pressed', 'false');
+    toggle.textContent = '赏雪';
+  }
+
+  toggle.addEventListener('click', () => running ? stop() : start());
+  addEventListener('resize', resize);
+  addEventListener('pointermove', onMove, { passive: true });
+  addEventListener('wheel', onWheel, { passive: true });
+})();
+</script>
+</body>
+</html>
